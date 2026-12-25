@@ -27,7 +27,7 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "Matematik20")
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "bs_default_token_change_me")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "bilimsinov-secret-key")
@@ -137,14 +137,29 @@ def grade_with_gemini(section_name: str, items: list[dict]) -> tuple[float, str]
             f"Bo'lim: {section_name}\n"
             f"Masalalar: {json.dumps(items, ensure_ascii=False)}"
         )
-        response = client.models.generate_content(
-            model=os.environ.get("GEMINI_MODEL", GEMINI_MODEL),
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.2,
-            ),
-        )
+        preferred_model = os.environ.get("GEMINI_MODEL", GEMINI_MODEL).strip() or GEMINI_MODEL
+        models_to_try = []
+        for m in [preferred_model, "gemini-3.5-flash", "gemini-2.5-flash"]:
+            if m and m not in models_to_try:
+                models_to_try.append(m)
+
+        response = None
+        last_err = None
+        for model_name in models_to_try:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.2,
+                    ),
+                )
+                break
+            except Exception as e:
+                last_err = e
+        if response is None:
+            raise last_err
         text = (response.text or "").strip()
         if text.startswith("```"):
             text = text.strip("`").replace("json", "", 1).strip()
