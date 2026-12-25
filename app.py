@@ -37,6 +37,7 @@ app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -85,7 +86,6 @@ def init_db():
         """
     )
 
-    # Eski DB mavjud bo'lsa, yetishmayotgan ustunlarni qo'shish
     cols = {r["name"] for r in cur.execute("PRAGMA table_info(submissions)").fetchall()}
     if "max_score" not in cols:
         cur.execute("ALTER TABLE submissions ADD COLUMN max_score REAL NOT NULL DEFAULT 0")
@@ -109,6 +109,13 @@ init_db()
 
 def normalize_name(name: str) -> str:
     return re.sub(r"\s+", " ", (name or "").strip().lower())
+
+
+def clean_json_text(text: str) -> str:
+    cleaned = (text or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
 
 
 def is_admin_request() -> bool:
@@ -150,14 +157,15 @@ def grade_with_gemini(section_name: str, items: list[dict]) -> tuple[float, floa
             "   - 2 ball: asosiy g'oya to'g'ri, kichik arifmetik yoki yozuv kamchiligi bor.\n"
             "   - 1 ball: faqat qisman to'g'ri qadamlar bor.\n"
             "   - 0 ball: yechilish yozilmagan yoki butunlay noto'g'ri.\n"
-            "Har bir masala uchun maksimal 4 ball (1 + 3).\n\n"
+            "Har bir masala uchun maksimal 4 ball (1 + 3). Agar correct_answer bo'sh bo'lsa, masalani o'zingiz yechib solishtiring.\n"
+            "BARCHA masalalarni items ro'yxatiga qaytaring.\n\n"
             "Javobni FAQAT JSON formatda qaytaring:\n"
-            '{\n'
+            "{\n"
             '  "items": [\n'
             '    {"question_id": 1, "answer_score": 1, "solution_score": 3, "note": "qisqa izoh"}\n'
-            '  ],\n'
+            "  ],\n"
             '  "comment": "o\'quvchi uchun umumiy qisqa o\'zbekcha izoh"\n'
-            '}\n\n'
+            "}\n\n"
             f"Bo'lim: {section_name}\n"
             f"Masalalar: {json.dumps(items, ensure_ascii=False)}"
         )
@@ -187,33 +195,40 @@ def grade_with_gemini(section_name: str, items: list[dict]) -> tuple[float, floa
         if response is None:
             raise last_err
 
-        text = (response.text or "").strip()
-        if text.startswith("```"):
-            text = text.strip("`").replace("json", "", 1).strip()
-
-        data = json.loads(text)
+        data = json.loads(clean_json_text(response.text))
         raw_items = data.get("items") or []
 
-        valid_qids = {int(it["question_id"]) for it in items}
+        by_qid = {}
+        for row in raw_items:
+            try:
+                qid = int(row.get("question_id", 0))
+            except (TypeError, ValueError):
+                continue
+            by_qid[qid] = row
+
         breakdown = []
         total_score = 0.0
 
-        for row in raw_items:
-            qid = int(row.get("question_id", 0))
-            if qid not in valid_qids:
-                continue
-            ans_s = 1.0 if float(row.get("answer_score", 0)) >= 0.5 else 0.0
-            sol_s = max(0.0, min(3.0, float(row.get("solution_score", 0))))
-            sol_s = round(sol_s)
-            note = str(row.get("note", "")).strip()
+        for it in items:
+            qid = int(it["question_id"])
+            row = by_qid.get(qid)
+            if row is None:
+                ans_s = 0
+                sol_s = 0
+                note = "AI bu masalani baholamadi."
+            else:
+                ans_s = 1 if float(row.get("answer_score", 0)) >= 0.5 else 0
+                sol_s = int(round(max(0.0, min(3.0, float(row.get("solution_score", 0))))))
+                note = str(row.get("note", "")).strip()
+
             q_total = ans_s + sol_s
             total_score += q_total
             breakdown.append(
                 {
                     "question_id": qid,
-                    "answer_score": int(ans_s),
-                    "solution_score": int(sol_s),
-                    "total": int(q_total),
+                    "answer_score": ans_s,
+                    "solution_score": sol_s,
+                    "total": q_total,
                     "note": note,
                 }
             )
@@ -447,6 +462,10 @@ def create_submission():
         (section_id,),
     ).fetchall()
 
+    if not q_rows:
+        conn.close()
+        return jsonify({"error": "Bu bo'limda hali masala yo'q."}), 400
+
     items = []
     for q in q_rows:
         qid_str = str(q["id"])
@@ -557,7 +576,8 @@ def report_pdf():
     c.setFont("Helvetica", 10)
     for idx, r in enumerate(rows, start=1):
         max_s = int(r["max_score"]) if r["max_score"] else 0
-        score_str = f"{int(r['score']) if float(r['score']).is_integer() else r['score']}/{max_s}" if max_s else str(r["score"])
+        s_val = int(r["score"]) if float(r["score"]).is_integer() else r["score"]
+        score_str = f"{s_val}/{max_s}" if max_s else str(s_val)
         line = f"{idx}. {r['student_name']} | {r['section_name']} | Ball: {score_str} | {r['comment'][:60]}"
         c.drawString(40, y, line)
         y -= 18
@@ -725,36 +745,45 @@ INDEX_HTML = """<!DOCTYPE html>
 
     async function submitAdminLogin() {
       const password = document.getElementById('adminPassInput').value;
-      const res = await fetch('/api/admin/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        alert(data.error || 'Kirishda xato');
-        return;
+      try {
+        const res = await fetch('/api/admin/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          alert(data.error || 'Kirishda xato');
+          return;
+        }
+        adminToken = data.token;
+        localStorage.setItem('bs_admin_token', adminToken);
+        closeAdminLogin();
+        switchMode('admin');
+      } catch (err) {
+        alert("Server bilan aloqa yo'q: " + err.message);
       }
-      adminToken = data.token;
-      localStorage.setItem('bs_admin_token', adminToken);
-      closeAdminLogin();
-      switchMode('admin');
     }
 
     async function refreshAll() {
-      const res = await fetch('/api/sections');
-      sections = await res.json();
+      try {
+        const res = await fetch('/api/sections');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        sections = await res.json();
 
-      const sSel = document.getElementById('studentSectionSelect');
-      const aSel = document.getElementById('adminSectionSelect');
-      const prevS = sSel.value;
-      const prevA = aSel.value;
+        const sSel = document.getElementById('studentSectionSelect');
+        const aSel = document.getElementById('adminSectionSelect');
+        const prevS = sSel.value;
+        const prevA = aSel.value;
 
-      sSel.innerHTML = sections.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
-      aSel.innerHTML = sections.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+        sSel.innerHTML = sections.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+        aSel.innerHTML = sections.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
 
-      if (prevS && sections.some(s => String(s.id) === String(prevS))) sSel.value = prevS;
-      if (prevA && sections.some(s => String(s.id) === String(prevA))) aSel.value = prevA;
+        if (prevS && sections.some(s => String(s.id) === String(prevS))) sSel.value = prevS;
+        if (prevA && sections.some(s => String(s.id) === String(prevA))) aSel.value = prevA;
+      } catch (err) {
+        document.getElementById('questionsBox').textContent = "Bo'limlarni yuklab bo'lmadi: " + err.message;
+      }
     }
 
     async function onStudentSectionChange() {
@@ -777,30 +806,44 @@ INDEX_HTML = """<!DOCTYPE html>
         : `<span class="badge-closed">Sinov to'xtatilgan</span>`;
       submitBtn.disabled = !sec.is_open;
 
-      const res = await fetch(`/api/questions?section_id=${sec.id}`);
-      currentQuestions = await res.json();
+      try {
+        const res = await fetch(`/api/questions?section_id=${sec.id}`);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        currentQuestions = await res.json();
 
-      if (!currentQuestions.length) {
-        box.textContent = "Bu bo'limda hali masala yo'q.";
-        return;
+        if (!currentQuestions.length) {
+          box.textContent = "Bu bo'limda hali masala yo'q.";
+          return;
+        }
+
+        box.innerHTML = currentQuestions.map((q, idx) => `
+          <div style="margin-bottom:18px; padding-bottom:14px; border-bottom:1px solid #f3f4f6;">
+            <div><strong>${idx + 1}. ${escapeHtml(q.prompt)}</strong></div>
+            ${q.image_url ? `<img src="${q.image_url}" style="max-width:320px; margin-top:8px; border-radius:8px;" />` : ''}
+            <span class="label-mini">Yakuniy javob (1 ball)</span>
+            <input class="grow ans-input" data-qid="${q.id}" placeholder="Javobingizni yozing..." style="width:100%; box-sizing:border-box;" ${sec.is_open ? '' : 'disabled'} />
+            <span class="label-mini">Yechilish (3 ballgacha)</span>
+            <textarea class="grow sol-input" data-qid="${q.id}" rows="3" placeholder="Yechish yo'lini bosqichma-bosqich yozing..." style="width:100%; box-sizing:border-box;" ${sec.is_open ? '' : 'disabled'}></textarea>
+          </div>
+        `).join('');
+      } catch (err) {
+        box.textContent = "Masalalarni yuklashda xato: " + err.message;
       }
-
-      box.innerHTML = currentQuestions.map((q, idx) => `
-        <div style="margin-bottom:18px; padding-bottom:14px; border-bottom:1px solid #f3f4f6;">
-          <div><strong>${idx + 1}. ${escapeHtml(q.prompt)}</strong></div>
-          ${q.image_url ? `<img src="${q.image_url}" style="max-width:320px; margin-top:8px; border-radius:8px;" />` : ''}
-          <span class="label-mini">Yakuniy javob (1 ball)</span>
-          <input class="grow ans-input" data-qid="${q.id}" placeholder="Javobingizni yozing..." style="width:100%; box-sizing:border-box;" ${sec.is_open ? '' : 'disabled'} />
-          <span class="label-mini">Yechilish (3 ballgacha)</span>
-          <textarea class="grow sol-input" data-qid="${q.id}" rows="3" placeholder="Yechish yo'lini bosqichma-bosqich yozing..." style="width:100%; box-sizing:border-box;" ${sec.is_open ? '' : 'disabled'}></textarea>
-        </div>
-      `).join('');
     }
 
     async function submitAnswers() {
       const name = document.getElementById('studentName').value.trim();
       const secId = Number(document.getElementById('studentSectionSelect').value);
       const msgEl = document.getElementById('studentMsg');
+
+      if (!name) {
+        msgEl.textContent = "Iltimos, Ism Familiyangizni kiriting.";
+        return;
+      }
+      if (!secId) {
+        msgEl.textContent = "Bo'lim tanlanmagan.";
+        return;
+      }
 
       const answers = {};
       const solutions = {};
@@ -812,20 +855,24 @@ INDEX_HTML = """<!DOCTYPE html>
       });
 
       msgEl.textContent = "Yuborilmoqda va AI tekshirmoqda...";
-      const res = await fetch('/api/submissions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ student_name: name, section_id: secId, answers, solutions })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        msgEl.textContent = data.error || "Xato yuz berdi";
-        return;
+      try {
+        const res = await fetch('/api/submissions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ student_name: name, section_id: secId, answers, solutions })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          msgEl.textContent = data.error || "Xato yuz berdi";
+          return;
+        }
+        const details = (data.breakdown || []).map((b, i) =>
+          `#${i + 1}: javob ${b.answer_score}/1 + yechilish ${b.solution_score}/3 = ${b.total}/4`
+        ).join(' | ');
+        msgEl.textContent = `Qabul qilindi! Ball: ${data.score}/${data.max_score} — ${data.comment}${details ? ' (' + details + ')' : ''}`;
+      } catch (err) {
+        msgEl.textContent = "Server bilan aloqa xatosi: " + err.message;
       }
-      const details = (data.breakdown || []).map((b, i) =>
-        `#${i + 1}: javob ${b.answer_score}/1 + yechilish ${b.solution_score}/3 = ${b.total}/4`
-      ).join(' | ');
-      msgEl.textContent = `Qabul qilindi! Ball: ${data.score}/${data.max_score} — ${data.comment}${details ? ' (' + details + ')' : ''}`;
     }
 
     async function renderAdmin() {
@@ -837,18 +884,23 @@ INDEX_HTML = """<!DOCTYPE html>
         </div>
       `).join('');
 
-      const rRes = await fetch('/api/submissions');
-      const rows = await rRes.json();
-      const body = document.getElementById('resultsBody');
-      body.innerHTML = rows.map((r, i) => `
-        <tr>
-          <td>${i + 1}</td>
-          <td>${escapeHtml(r.student_name)}</td>
-          <td>${escapeHtml(r.section_name)}</td>
-          <td>${r.max_score ? `${r.score}/${r.max_score}` : r.score}</td>
-          <td>${escapeHtml(r.comment)}</td>
-        </tr>
-      `).join('');
+      try {
+        const rRes = await fetch('/api/submissions');
+        if (!rRes.ok) throw new Error('HTTP ' + rRes.status);
+        const rows = await rRes.json();
+        const body = document.getElementById('resultsBody');
+        body.innerHTML = rows.map((r, i) => `
+          <tr>
+            <td>${i + 1}</td>
+            <td>${escapeHtml(r.student_name)}</td>
+            <td>${escapeHtml(r.section_name)}</td>
+            <td>${r.max_score ? `${r.score}/${r.max_score}` : r.score}</td>
+            <td>${escapeHtml(r.comment)}</td>
+          </tr>
+        `).join('');
+      } catch (err) {
+        document.getElementById('adminMsg').textContent = "Natijalarni yuklashda xato: " + err.message;
+      }
     }
 
     async function addSection() {
@@ -856,20 +908,24 @@ INDEX_HTML = """<!DOCTYPE html>
       const msgEl = document.getElementById('adminMsg');
       if (!name) return;
 
-      const res = await fetch('/api/sections', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-        body: JSON.stringify({ name })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        msgEl.textContent = data.error || 'Xato';
-        return;
+      try {
+        const res = await fetch('/api/sections', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
+          body: JSON.stringify({ name })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          msgEl.textContent = data.error || 'Xato';
+          return;
+        }
+        document.getElementById('newSectionName').value = '';
+        msgEl.textContent = `Bo'lim qo'shildi: ${data.name} (Ochiq)`;
+        await refreshAll();
+        await renderAdmin();
+      } catch (err) {
+        msgEl.textContent = "Server bilan aloqa xatosi: " + err.message;
       }
-      document.getElementById('newSectionName').value = '';
-      msgEl.textContent = `Bo'lim qo'shildi: ${data.name} (Ochiq)`;
-      await refreshAll();
-      await renderAdmin();
     }
 
     async function addQuestion() {
@@ -879,26 +935,35 @@ INDEX_HTML = """<!DOCTYPE html>
       const fileInput = document.getElementById('qImage');
       const msgEl = document.getElementById('adminMsg');
 
+      if (!secId || !prompt) {
+        msgEl.textContent = "Bo'lim va masala matnini kiriting.";
+        return;
+      }
+
       const fd = new FormData();
       fd.append('section_id', secId);
       fd.append('prompt', prompt);
       fd.append('correct_answer', answer);
       if (fileInput.files[0]) fd.append('image', fileInput.files[0]);
 
-      const res = await fetch('/api/questions', {
-        method: 'POST',
-        headers: { 'X-Admin-Token': adminToken },
-        body: fd
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        msgEl.textContent = data.error || 'Xato';
-        return;
+      try {
+        const res = await fetch('/api/questions', {
+          method: 'POST',
+          headers: { 'X-Admin-Token': adminToken },
+          body: fd
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          msgEl.textContent = data.error || 'Xato';
+          return;
+        }
+        document.getElementById('qPrompt').value = '';
+        document.getElementById('qAnswer').value = '';
+        fileInput.value = '';
+        msgEl.textContent = "Masala qo'shildi.";
+      } catch (err) {
+        msgEl.textContent = "Server bilan aloqa xatosi: " + err.message;
       }
-      document.getElementById('qPrompt').value = '';
-      document.getElementById('qAnswer').value = '';
-      fileInput.value = '';
-      msgEl.textContent = "Masala qo'shildi.";
     }
 
     function openExamToggleModal() {
@@ -919,38 +984,47 @@ INDEX_HTML = """<!DOCTYPE html>
 
     async function confirmExamToggle() {
       const sectionId = Number(document.getElementById('examToggleSelect').value);
-      const res = await fetch('/api/sections/toggle', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-        body: JSON.stringify({ section_id: sectionId })
-      });
-      const data = await res.json();
-      closeExamToggleModal();
-      if (!res.ok) {
-        alert(data.error || 'Xato');
-        return;
+      try {
+        const res = await fetch('/api/sections/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
+          body: JSON.stringify({ section_id: sectionId })
+        });
+        const data = await res.json();
+        closeExamToggleModal();
+        if (!res.ok) {
+          alert(data.error || 'Xato');
+          return;
+        }
+        document.getElementById('adminMsg').textContent =
+          `"${data.name}" holati: ${data.is_open ? 'Ochiq' : "To'xtatilgan"}`;
+        await refreshAll();
+        await renderAdmin();
+      } catch (err) {
+        closeExamToggleModal();
+        alert("Server bilan aloqa xatosi: " + err.message);
       }
-      document.getElementById('adminMsg').textContent =
-        `"${data.name}" holati: ${data.is_open ? 'Ochiq' : "To'xtatilgan"}`;
-      await refreshAll();
-      await renderAdmin();
     }
 
     async function downloadPdf() {
-      const res = await fetch('/api/report.pdf', {
-        headers: { 'X-Admin-Token': adminToken }
-      });
-      if (!res.ok) {
-        alert('PDF yuklashda xato');
-        return;
+      try {
+        const res = await fetch('/api/report.pdf', {
+          headers: { 'X-Admin-Token': adminToken }
+        });
+        if (!res.ok) {
+          alert('PDF yuklashda xato');
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'bilimsinov-natijalar.pdf';
+        a.click();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        alert("PDF yuklashda xato: " + err.message);
       }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'bilimsinov-natijalar.pdf';
-      a.click();
-      URL.revokeObjectURL(url);
     }
 
     function escapeHtml(str) {
