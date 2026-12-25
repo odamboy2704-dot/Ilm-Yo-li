@@ -74,14 +74,26 @@ def init_db():
             norm_name TEXT NOT NULL,
             section_id INTEGER NOT NULL,
             score REAL NOT NULL DEFAULT 0,
+            max_score REAL NOT NULL DEFAULT 0,
             comment TEXT NOT NULL DEFAULT '',
             answers_json TEXT NOT NULL DEFAULT '{}',
             solutions_json TEXT NOT NULL DEFAULT '{}',
+            breakdown_json TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL,
             FOREIGN KEY (section_id) REFERENCES sections(id) ON DELETE CASCADE
         )
         """
     )
+
+    # Eski DB mavjud bo'lsa, yetishmayotgan ustunlarni qo'shish
+    cols = {r["name"] for r in cur.execute("PRAGMA table_info(submissions)").fetchall()}
+    if "max_score" not in cols:
+        cur.execute("ALTER TABLE submissions ADD COLUMN max_score REAL NOT NULL DEFAULT 0")
+    if "solutions_json" not in cols:
+        cur.execute("ALTER TABLE submissions ADD COLUMN solutions_json TEXT NOT NULL DEFAULT '{}'")
+    if "breakdown_json" not in cols:
+        cur.execute("ALTER TABLE submissions ADD COLUMN breakdown_json TEXT NOT NULL DEFAULT '[]'")
+
     existing = cur.execute("SELECT COUNT(*) AS c FROM sections").fetchone()["c"]
     if existing == 0:
         cur.execute(
@@ -119,24 +131,37 @@ def require_admin(fn):
     return wrapper
 
 
-def grade_with_gemini(section_name: str, items: list[dict]) -> tuple[float, str]:
+def grade_with_gemini(section_name: str, items: list[dict]) -> tuple[float, float, str, list[dict]]:
+    max_score = float(len(items) * 4)
+    if not items:
+        return 0.0, 0.0, "Bu bo'limda masala yo'q.", []
+
     api_key = os.environ.get("GEMINI_API_KEY", "").strip() or GEMINI_API_KEY
     if not api_key:
-        return 0.0, "GEMINI_API_KEY topilmadi (Render Environment ni tekshiring)."
+        return 0.0, max_score, "GEMINI_API_KEY topilmadi (Render Environment ni tekshiring).", []
 
     try:
         client = genai.Client(api_key=api_key)
         prompt = (
-            "Siz matematika o'qituvchisisiz. Har bir masala bo'yicha o'quvchining "
-            "yakuniy javobini (student_answer) va yechilish bosqichlarini (student_solution) "
-            "to'g'ri javob (correct_answer) bilan solishtirib baholang.\n"
-            "Qoidalar:\n"
-            "- Yechilish bo'lmasa yoki noto'g'ri bo'lsa, ballni kamaytiring va izohda yozing.\n"
-            "- Javobni FAQAT JSON formatda qaytaring: "
-            '{"score": 0, "comment": "qisqa ozbekcha izoh"}\n\n'
+            "Siz matematika o'qituvchisisiz. Har bir masalani QAT'IY quyidagi mezon bilan baholang:\n"
+            "1. Yakuniy javob (student_answer) uchun: to'g'ri bo'lsa 1 ball, noto'g'ri yoki bo'sh bo'lsa 0 ball (answer_score: 0 yoki 1).\n"
+            "2. Yechilish bosqichlari (student_solution) uchun: 0 dan 3 ballgacha (solution_score: 0, 1, 2 yoki 3).\n"
+            "   - 3 ball: yechilish to'liq, mantiqiy va xatosiz.\n"
+            "   - 2 ball: asosiy g'oya to'g'ri, kichik arifmetik yoki yozuv kamchiligi bor.\n"
+            "   - 1 ball: faqat qisman to'g'ri qadamlar bor.\n"
+            "   - 0 ball: yechilish yozilmagan yoki butunlay noto'g'ri.\n"
+            "Har bir masala uchun maksimal 4 ball (1 + 3).\n\n"
+            "Javobni FAQAT JSON formatda qaytaring:\n"
+            '{\n'
+            '  "items": [\n'
+            '    {"question_id": 1, "answer_score": 1, "solution_score": 3, "note": "qisqa izoh"}\n'
+            '  ],\n'
+            '  "comment": "o\'quvchi uchun umumiy qisqa o\'zbekcha izoh"\n'
+            '}\n\n'
             f"Bo'lim: {section_name}\n"
             f"Masalalar: {json.dumps(items, ensure_ascii=False)}"
         )
+
         preferred_model = os.environ.get("GEMINI_MODEL", GEMINI_MODEL).strip() or GEMINI_MODEL
         models_to_try = []
         for m in [preferred_model, "gemini-3.5-flash", "gemini-2.5-flash"]:
@@ -158,18 +183,46 @@ def grade_with_gemini(section_name: str, items: list[dict]) -> tuple[float, str]
                 break
             except Exception as e:
                 last_err = e
+
         if response is None:
             raise last_err
+
         text = (response.text or "").strip()
         if text.startswith("```"):
             text = text.strip("`").replace("json", "", 1).strip()
+
         data = json.loads(text)
-        score = max(0.0, min(100.0, float(data.get("score", 0))))
+        raw_items = data.get("items") or []
+
+        valid_qids = {int(it["question_id"]) for it in items}
+        breakdown = []
+        total_score = 0.0
+
+        for row in raw_items:
+            qid = int(row.get("question_id", 0))
+            if qid not in valid_qids:
+                continue
+            ans_s = 1.0 if float(row.get("answer_score", 0)) >= 0.5 else 0.0
+            sol_s = max(0.0, min(3.0, float(row.get("solution_score", 0))))
+            sol_s = round(sol_s)
+            note = str(row.get("note", "")).strip()
+            q_total = ans_s + sol_s
+            total_score += q_total
+            breakdown.append(
+                {
+                    "question_id": qid,
+                    "answer_score": int(ans_s),
+                    "solution_score": int(sol_s),
+                    "total": int(q_total),
+                    "note": note,
+                }
+            )
+
         comment = str(data.get("comment", "Baholandi.")).strip()
-        return score, comment
+        return total_score, max_score, comment, breakdown
     except Exception as e:
         msg = str(e).replace("\n", " ").strip()[:160]
-        return 0.0, f"Gemini xatosi: {msg}"
+        return 0.0, max_score, f"Gemini xatosi: {msg}", []
 
 
 @app.route("/")
@@ -407,25 +460,27 @@ def create_submission():
             }
         )
 
-    score, comment = grade_with_gemini(sec["name"], items)
+    score, max_score, comment, breakdown = grade_with_gemini(sec["name"], items)
 
     cur = conn.cursor()
     cur.execute(
         """
         INSERT INTO submissions (
-            student_name, norm_name, section_id, score, comment,
-            answers_json, solutions_json, created_at
+            student_name, norm_name, section_id, score, max_score, comment,
+            answers_json, solutions_json, breakdown_json, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             student_name,
             norm_name,
             section_id,
             score,
+            max_score,
             comment,
             json.dumps(answers, ensure_ascii=False),
             json.dumps(solutions, ensure_ascii=False),
+            json.dumps(breakdown, ensure_ascii=False),
             datetime.utcnow().isoformat(),
         ),
     )
@@ -439,7 +494,9 @@ def create_submission():
             "student_name": student_name,
             "section_name": sec["name"],
             "score": score,
+            "max_score": max_score,
             "comment": comment,
+            "breakdown": breakdown,
         }
     ), 201
 
@@ -449,7 +506,8 @@ def list_submissions():
     conn = get_db()
     rows = conn.execute(
         """
-        SELECT s.id, s.student_name, sec.name AS section_name, s.score, s.comment, s.created_at
+        SELECT s.id, s.student_name, sec.name AS section_name, s.score, s.max_score,
+               s.comment, s.breakdown_json, s.created_at
         FROM submissions s
         JOIN sections sec ON sec.id = s.section_id
         ORDER BY s.score DESC, s.id ASC
@@ -463,7 +521,9 @@ def list_submissions():
                 "student_name": r["student_name"],
                 "section_name": r["section_name"],
                 "score": r["score"],
+                "max_score": r["max_score"],
                 "comment": r["comment"],
+                "breakdown": json.loads(r["breakdown_json"] or "[]"),
                 "created_at": r["created_at"],
             }
             for r in rows
@@ -477,7 +537,7 @@ def report_pdf():
     conn = get_db()
     rows = conn.execute(
         """
-        SELECT s.student_name, sec.name AS section_name, s.score, s.comment
+        SELECT s.student_name, sec.name AS section_name, s.score, s.max_score, s.comment
         FROM submissions s
         JOIN sections sec ON sec.id = s.section_id
         ORDER BY s.score DESC, s.id ASC
@@ -496,7 +556,9 @@ def report_pdf():
 
     c.setFont("Helvetica", 10)
     for idx, r in enumerate(rows, start=1):
-        line = f"{idx}. {r['student_name']} | {r['section_name']} | Ball: {r['score']} | {r['comment'][:60]}"
+        max_s = int(r["max_score"]) if r["max_score"] else 0
+        score_str = f"{int(r['score']) if float(r['score']).is_integer() else r['score']}/{max_s}" if max_s else str(r["score"])
+        line = f"{idx}. {r['student_name']} | {r['section_name']} | Ball: {score_str} | {r['comment'][:60]}"
         c.drawString(40, y, line)
         y -= 18
         if y < 50:
@@ -539,6 +601,7 @@ INDEX_HTML = """<!DOCTYPE html>
     .modal { background: #fff; border-radius: 12px; padding: 22px; width: 100%; max-width: 440px; box-shadow: 0 10px 30px rgba(0,0,0,.2); }
     .msg { margin-top: 10px; font-size: 14px; font-weight: 500; }
     .label-mini { display: block; font-size: 12px; color: #4b5563; margin-top: 8px; margin-bottom: 4px; font-weight: 600; }
+    .hint { font-size: 12px; color: #6b7280; margin-top: 4px; }
   </style>
 </head>
 <body>
@@ -557,6 +620,7 @@ INDEX_HTML = """<!DOCTYPE html>
           <div>Holat: <strong id="studentSectionStatus">Bo'lim tanlanmagan</strong></div>
           <select id="studentSectionSelect" onchange="onStudentSectionChange()"></select>
         </div>
+        <div class="hint">Baholash: har bir masala uchun javob — 1 ball, yechilish — 3 ballgacha (jami 4 ball).</div>
         <div class="row" style="margin-top:12px;">
           <input id="studentName" class="grow" placeholder="Ism Familiya" />
         </div>
@@ -686,8 +750,8 @@ INDEX_HTML = """<!DOCTYPE html>
       const prevS = sSel.value;
       const prevA = aSel.value;
 
-      sSel.innerHTML = sections.map(s => `<option value="${s.id}">${s.name}</option>`).join('');
-      aSel.innerHTML = sections.map(s => `<option value="${s.id}">${s.name}</option>`).join('');
+      sSel.innerHTML = sections.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+      aSel.innerHTML = sections.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
 
       if (prevS && sections.some(s => String(s.id) === String(prevS))) sSel.value = prevS;
       if (prevA && sections.some(s => String(s.id) === String(prevA))) aSel.value = prevA;
@@ -725,10 +789,10 @@ INDEX_HTML = """<!DOCTYPE html>
         <div style="margin-bottom:18px; padding-bottom:14px; border-bottom:1px solid #f3f4f6;">
           <div><strong>${idx + 1}. ${escapeHtml(q.prompt)}</strong></div>
           ${q.image_url ? `<img src="${q.image_url}" style="max-width:320px; margin-top:8px; border-radius:8px;" />` : ''}
-          <span class="label-mini">Yakuniy javob</span>
+          <span class="label-mini">Yakuniy javob (1 ball)</span>
           <input class="grow ans-input" data-qid="${q.id}" placeholder="Javobingizni yozing..." style="width:100%; box-sizing:border-box;" ${sec.is_open ? '' : 'disabled'} />
-          <span class="label-mini">Yechilish (bosqichma-bosqich)</span>
-          <textarea class="grow sol-input" data-qid="${q.id}" rows="3" placeholder="Yechish yo'lini yozing..." style="width:100%; box-sizing:border-box;" ${sec.is_open ? '' : 'disabled'}></textarea>
+          <span class="label-mini">Yechilish (3 ballgacha)</span>
+          <textarea class="grow sol-input" data-qid="${q.id}" rows="3" placeholder="Yechish yo'lini bosqichma-bosqich yozing..." style="width:100%; box-sizing:border-box;" ${sec.is_open ? '' : 'disabled'}></textarea>
         </div>
       `).join('');
     }
@@ -758,7 +822,10 @@ INDEX_HTML = """<!DOCTYPE html>
         msgEl.textContent = data.error || "Xato yuz berdi";
         return;
       }
-      msgEl.textContent = `Qabul qilindi! Ball: ${data.score} — ${data.comment}`;
+      const details = (data.breakdown || []).map((b, i) =>
+        `#${i + 1}: javob ${b.answer_score}/1 + yechilish ${b.solution_score}/3 = ${b.total}/4`
+      ).join(' | ');
+      msgEl.textContent = `Qabul qilindi! Ball: ${data.score}/${data.max_score} — ${data.comment}${details ? ' (' + details + ')' : ''}`;
     }
 
     async function renderAdmin() {
@@ -778,7 +845,7 @@ INDEX_HTML = """<!DOCTYPE html>
           <td>${i + 1}</td>
           <td>${escapeHtml(r.student_name)}</td>
           <td>${escapeHtml(r.section_name)}</td>
-          <td>${r.score}</td>
+          <td>${r.max_score ? `${r.score}/${r.max_score}` : r.score}</td>
           <td>${escapeHtml(r.comment)}</td>
         </tr>
       `).join('');
@@ -888,7 +955,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
     function escapeHtml(str) {
       return String(str || '').replace(/[&<>"']/g, m => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        '&': '&', '<': '<', '>': '>', '"': '"', "'": '''
       }[m]));
     }
 
