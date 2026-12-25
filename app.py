@@ -4,7 +4,7 @@ import json
 import os
 import re
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import wraps
 
 from flask import (
@@ -34,8 +34,16 @@ app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "bilimsinov-secret-key")
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
 
 
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    db_path = os.environ.get("DB_PATH", DB_PATH)
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
@@ -98,7 +106,7 @@ def init_db():
     if existing == 0:
         cur.execute(
             "INSERT INTO sections (name, is_open, created_at) VALUES (?, 1, ?)",
-            ("Tenglamalar sistemasi", datetime.utcnow().isoformat()),
+            ("Tenglamalar sistemasi", utc_now_iso()),
         )
     conn.commit()
     conn.close()
@@ -119,11 +127,13 @@ def clean_json_text(text: str) -> str:
 
 
 def is_admin_request() -> bool:
+    admin_token = os.environ.get("ADMIN_TOKEN", ADMIN_TOKEN).strip()
+    admin_pass = os.environ.get("ADMIN_PASS", ADMIN_PASS).strip()
     token = request.headers.get("X-Admin-Token", "").strip()
-    if token and ADMIN_TOKEN and token == ADMIN_TOKEN:
+    if token and admin_token and token == admin_token:
         return True
     auth_pass = request.headers.get("X-Admin-Pass", "").strip()
-    if auth_pass and ADMIN_PASS and auth_pass == ADMIN_PASS:
+    if auth_pass and admin_pass and auth_pass == admin_pass:
         return True
     return False
 
@@ -245,6 +255,11 @@ def index():
     return INDEX_HTML
 
 
+@app.route("/favicon.ico")
+def favicon():
+    return ("", 204)
+
+
 @app.route("/uploads/<path:filename>")
 def uploaded_file(filename):
     safe_name = os.path.basename(filename)
@@ -253,11 +268,13 @@ def uploaded_file(filename):
 
 @app.post("/api/admin/login")
 def admin_login():
+    admin_pass = os.environ.get("ADMIN_PASS", ADMIN_PASS).strip()
+    admin_token = os.environ.get("ADMIN_TOKEN", ADMIN_TOKEN).strip()
     data = request.get_json(silent=True) or {}
     password = (data.get("password") or "").strip()
-    if not password or password != ADMIN_PASS:
+    if not password or password != admin_pass:
         return jsonify({"error": "Parol noto'g'ri"}), 401
-    return jsonify({"ok": True, "token": ADMIN_TOKEN})
+    return jsonify({"ok": True, "token": admin_token})
 
 
 @app.get("/api/sections")
@@ -293,7 +310,7 @@ def create_section():
         cur = conn.cursor()
         cur.execute(
             "INSERT INTO sections (name, is_open, created_at) VALUES (?, 1, ?)",
-            (name, datetime.utcnow().isoformat()),
+            (name, utc_now_iso()),
         )
         conn.commit()
         sec_id = cur.lastrowid
@@ -400,7 +417,7 @@ def create_question():
         if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
             return jsonify({"error": "Faqat PNG, JPG, JPEG, WEBP rasm yuklang"}), 400
         digest = hashlib.sha256(
-            f"{datetime.utcnow().isoformat()}-{file.filename}".encode()
+            f"{utc_now_iso()}-{file.filename}".encode()
         ).hexdigest()[:16]
         image_filename = f"{digest}{ext}"
         file.save(os.path.join(UPLOAD_DIR, image_filename))
@@ -414,7 +431,7 @@ def create_question():
     cur = conn.cursor()
     cur.execute(
         "INSERT INTO questions (section_id, prompt, correct_answer, image_path, created_at) VALUES (?, ?, ?, ?, ?)",
-        (section_id, prompt, correct_answer, image_filename, datetime.utcnow().isoformat()),
+        (section_id, prompt, correct_answer, image_filename, utc_now_iso()),
     )
     conn.commit()
     qid = cur.lastrowid
@@ -500,7 +517,7 @@ def create_submission():
             json.dumps(answers, ensure_ascii=False),
             json.dumps(solutions, ensure_ascii=False),
             json.dumps(breakdown, ensure_ascii=False),
-            datetime.utcnow().isoformat(),
+            utc_now_iso(),
         ),
     )
     conn.commit()
@@ -629,8 +646,8 @@ INDEX_HTML = """<!DOCTYPE html>
     <div class="card space">
       <h2 style="margin:0;">BilimSinov AI</h2>
       <div class="row">
-        <button class="secondary" onclick="switchMode('student')">O'quvchi</button>
-        <button class="secondary" onclick="openAdminLogin()">Admin</button>
+        <button id="studentModeBtn" class="secondary" type="button">O'quvchi</button>
+        <button id="adminModeBtn" class="secondary" type="button">Admin</button>
       </div>
     </div>
 
@@ -638,7 +655,7 @@ INDEX_HTML = """<!DOCTYPE html>
       <div class="card">
         <div class="space">
           <div>Holat: <strong id="studentSectionStatus">Bo'lim tanlanmagan</strong></div>
-          <select id="studentSectionSelect" onchange="onStudentSectionChange()"></select>
+          <select id="studentSectionSelect"></select>
         </div>
         <div class="hint">Baholash: har bir masala uchun javob — 1 ball, yechilish — 3 ballgacha (jami 4 ball).</div>
         <div class="row" style="margin-top:12px;">
@@ -649,17 +666,17 @@ INDEX_HTML = """<!DOCTYPE html>
       <div class="card" id="questionsBox">Bo'lim yuklanmoqda...</div>
 
       <div class="card">
-        <button id="submitBtn" onclick="submitAnswers()">Javoblarni yuborish</button>
+        <button id="submitBtn" type="button">Javoblarni yuborish</button>
         <div id="studentMsg" class="msg"></div>
       </div>
     </div>
 
     <div id="adminPanel" style="display:none;">
       <div class="card row">
-        <button onclick="openExamToggleModal()">Sinovni to'xtatish / boshlash</button>
-        <button class="secondary" onclick="downloadPdf()">PDF (Chop etish)</button>
+        <button id="openExamToggleBtn" type="button">Sinovni to'xtatish / boshlash</button>
+        <button id="downloadPdfBtn" class="secondary" type="button">PDF (Chop etish)</button>
         <input id="newSectionName" class="grow" placeholder="Yangi bo'lim nomi" />
-        <button onclick="addSection()">Bo'lim qo'shish</button>
+        <button id="addSectionBtn" type="button">Bo'lim qo'shish</button>
       </div>
 
       <div class="card">
@@ -676,7 +693,7 @@ INDEX_HTML = """<!DOCTYPE html>
         </div>
         <div class="row" style="margin-top:10px;">
           <input id="qImage" type="file" accept="image/*" />
-          <button onclick="addQuestion()">Qo'shish</button>
+          <button id="addQuestionBtn" type="button">Qo'shish</button>
         </div>
         <div id="adminMsg" class="msg"></div>
       </div>
@@ -698,8 +715,8 @@ INDEX_HTML = """<!DOCTYPE html>
       <h3 style="margin-top:0;">Qaysi sinovni to'xtatish yoki boshlash kerak?</h3>
       <select id="examToggleSelect" style="width:100%; margin-bottom:14px;"></select>
       <div class="row" style="justify-content:flex-end;">
-        <button class="ghost" onclick="closeExamToggleModal()">Bekor qilish</button>
-        <button onclick="confirmExamToggle()">Tasdiqlash</button>
+        <button id="cancelExamToggleBtn" class="ghost" type="button">Bekor qilish</button>
+        <button id="confirmExamToggleBtn" type="button">Tasdiqlash</button>
       </div>
     </div>
   </div>
@@ -709,8 +726,8 @@ INDEX_HTML = """<!DOCTYPE html>
       <h3 style="margin-top:0;">Admin kirish</h3>
       <input id="adminPassInput" type="password" placeholder="Parol" style="width:100%; box-sizing:border-box; margin-bottom:12px;" />
       <div class="row" style="justify-content:flex-end;">
-        <button class="ghost" onclick="closeAdminLogin()">Bekor qilish</button>
-        <button onclick="submitAdminLogin()">Kirish</button>
+        <button id="cancelAdminLoginBtn" class="ghost" type="button">Bekor qilish</button>
+        <button id="submitAdminLoginBtn" type="button">Kirish</button>
       </div>
     </div>
   </div>
@@ -1032,6 +1049,19 @@ INDEX_HTML = """<!DOCTYPE html>
         '&': '&', '<': '<', '>': '>', '"': '"', "'": '''
       }[m]));
     }
+
+    document.getElementById('studentModeBtn').addEventListener('click', () => switchMode('student'));
+    document.getElementById('adminModeBtn').addEventListener('click', openAdminLogin);
+    document.getElementById('studentSectionSelect').addEventListener('change', onStudentSectionChange);
+    document.getElementById('submitBtn').addEventListener('click', submitAnswers);
+    document.getElementById('openExamToggleBtn').addEventListener('click', openExamToggleModal);
+    document.getElementById('downloadPdfBtn').addEventListener('click', downloadPdf);
+    document.getElementById('addSectionBtn').addEventListener('click', addSection);
+    document.getElementById('addQuestionBtn').addEventListener('click', addQuestion);
+    document.getElementById('cancelExamToggleBtn').addEventListener('click', closeExamToggleModal);
+    document.getElementById('confirmExamToggleBtn').addEventListener('click', confirmExamToggle);
+    document.getElementById('cancelAdminLoginBtn').addEventListener('click', closeAdminLogin);
+    document.getElementById('submitAdminLoginBtn').addEventListener('click', submitAdminLogin);
 
     refreshAll().then(onStudentSectionChange);
   </script>
